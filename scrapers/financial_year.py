@@ -333,14 +333,82 @@ def optional_write_csv(path: Path, records: list[dict[str, Any]]) -> None:
         w.writerows(records)
 
 
+NUMERIC_VALUE_FIELDS = (
+    "equity", "debt_general_limit", "debt_vrr", "debt_far", "debt_total", "hybrid",
+    "mf_equity", "mf_debt", "mf_hybrid", "mf_solution_oriented", "mf_other",
+    "aif", "total_for_fy", "cumulative_total",
+)
+# Fields actually published in both legacy 6-col and modern 14-col schemas
+CORE_NUMERIC_FIELDS = ("equity", "debt_general_limit", "debt_vrr", "hybrid", "total_for_fy")
+
+
+def _all_core_null(rec: dict[str, Any]) -> bool:
+    return all(rec.get(f) is None for f in CORE_NUMERIC_FIELDS)
+
+
+def _has_modern_fields(records: list[dict[str, Any]]) -> bool:
+    return any(
+        r.get("debt_far") is not None or r.get("cumulative_total") is not None or r.get("mf_equity") is not None
+        for r in records
+    )
+
+
+def deduplicate_records(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Resolve upstream NSDL duplicate rows explicitly without silently dropping conflicts.
+
+    Rules:
+      * Exact duplicate rows (identical source values) -> keep 1 copy & log explicitly.
+      * Blank placeholder row (all core values NULL/'-') vs populated row -> keep populated row & log.
+      * Conflicting populated rows sharing the same record_key -> raise ValueError loudly.
+    """
+    kept: dict[str, dict[str, Any]] = {}
+    dup_events: list[dict[str, Any]] = []
+
+    for rec in records:
+        k = rec["record_key"]
+        if k not in kept:
+            kept[k] = rec
+            continue
+
+        prev = kept[k]
+        prev_vals = tuple(prev.get(f) for f in NUMERIC_VALUE_FIELDS)
+        curr_vals = tuple(rec.get(f) for f in NUMERIC_VALUE_FIELDS)
+
+        if prev_vals == curr_vals:
+            msg = f"exact_duplicate"
+            dup_events.append({"record_key": k, "reason": msg, "source_values": rec.get("source_values_json")})
+            print(f"[financial_year] WARNING: Upstream NSDL exact duplicate row for {k}; keeping single copy.", file=sys.stderr)
+            continue
+
+        prev_blank = _all_core_null(prev)
+        curr_blank = _all_core_null(rec)
+        if prev_blank and not curr_blank:
+            dup_events.append({"record_key": k, "reason": "replaced_blank_placeholder", "dropped": prev.get("source_values_json"), "kept": rec.get("source_values_json")})
+            print(f"[financial_year] WARNING: Upstream NSDL blank placeholder duplicate for {k}; keeping populated row.", file=sys.stderr)
+            kept[k] = rec
+            continue
+        if curr_blank and not prev_blank:
+            dup_events.append({"record_key": k, "reason": "dropped_blank_placeholder", "dropped": rec.get("source_values_json"), "kept": prev.get("source_values_json")})
+            print(f"[financial_year] WARNING: Upstream NSDL blank placeholder duplicate for {k}; keeping populated row.", file=sys.stderr)
+            continue
+
+        raise ValueError(
+            f"Conflicting duplicate FY rows for {k}: "
+            f"existing={prev.get('source_values_json')} vs incoming={rec.get('source_values_json')}"
+        )
+
+    return list(kept.values()), dup_events
+
+
 def run(host_env: str = "prod", output_path: Path = OUTPUT_JSON, write_csv: bool = False) -> dict[str, Any]:
     if host_env not in HOSTS:
         raise ValueError(f"Unsupported host {host_env!r}. Use 'prod' or 'pilot'.")
     url = f"{HOSTS[host_env]}/Reports/Yearwise.aspx?RptType=5"
     now = utc_now()
     existing = json.loads(output_path.read_text(encoding="utf-8")) if output_path.exists() else {}
+    existing_records = existing.get("records") or []
 
-    records: list[dict[str, Any]] = []
+    raw_records: list[dict[str, Any]] = []
     methods: dict[str, str] = {}
     as_of_date: str | None = None
 
@@ -366,18 +434,37 @@ def run(host_env: str = "prod", output_path: Path = OUTPUT_JSON, write_csv: bool
             method, parse_html = try_excel_export(session, url, page_html, curr)
             methods[curr] = method
             recs, as_of = parse_fy(parse_html, curr, url, host_env, now)
-            records.extend(recs)
+            raw_records.extend(recs)
             as_of_date = as_of_date or as_of
 
-    if not records:
+    if not raw_records:
         raise ValueError("Financial Year scraper extracted zero records")
-    seen: set[str] = set()
-    for r in records:
-        if r["record_key"] in seen:
-            raise ValueError(f"Duplicate FY key: {r['record_key']}")
-        seen.add(r["record_key"])
 
-    merged, revs, stats = merge_history(existing.get("records") or [], records, list(existing.get("revisions") or []), now)
+    records, dup_events = deduplicate_records(raw_records)
+
+    # Guard against NSDL serving a regressed legacy 6-col view (which also inflates
+    # INR Total by double-counting 1992-98) over richer 14-col historical records.
+    existing_is_modern = _has_modern_fields(existing_records)
+    incoming_is_modern = _has_modern_fields(records)
+    if existing_records and existing_is_modern and not incoming_is_modern:
+        existing_fys = {r["financial_year"] for r in existing_records if r.get("row_type") == "detail"}
+        incoming_fys = {r["financial_year"] for r in records if r.get("row_type") == "detail"}
+        new_fys = sorted(incoming_fys - existing_fys)
+        if not new_fys:
+            print(
+                f"[financial_year] WARNING: NSDL returned regressed legacy 6-col table "
+                f"(raw={len(raw_records)}, deduped={len(records)}, dups_resolved={len(dup_events)}) "
+                f"while {output_path.name} holds modern 14-col data ({len(existing_records)} records, "
+                f"{len(existing.get('revisions') or [])} revisions). Preserving existing file unchanged.",
+                file=sys.stderr,
+            )
+            return existing
+        raise RuntimeError(
+            f"NSDL returned regressed legacy 6-col table containing new FY(s) {new_fys}; "
+            f"refusing to overwrite modern 14-col history automatically."
+        )
+
+    merged, revs, stats = merge_history(existing_records, records, list(existing.get("revisions") or []), now)
     fys = sorted({r["financial_year"] for r in merged if r["row_type"] == "detail"})
 
     doc = {
@@ -395,6 +482,7 @@ def run(host_env: str = "prod", output_path: Path = OUTPUT_JSON, write_csv: bool
         "record_count": len(merged),
         "financial_year_count": len(fys),
         "last_update_stats": stats,
+        "upstream_duplicates_resolved": dup_events,
         "records": merged,
         "revisions": revs,
     }
@@ -404,7 +492,8 @@ def run(host_env: str = "prod", output_path: Path = OUTPUT_JSON, write_csv: bool
 
     print(
         f"[financial_year] OK -> {output_path} | as_of={as_of_date} | "
-        f"range={doc['reporting_period']} | methods={methods} | records={len(merged)} ({stats})"
+        f"range={doc['reporting_period']} | methods={methods} | "
+        f"records={len(merged)} ({stats}) | dups_resolved={len(dup_events)}"
     )
     return doc
 
