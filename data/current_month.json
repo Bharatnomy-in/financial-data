@@ -3,8 +3,8 @@
   "source_url": "https://fpi.nsdl.co.in/web/Reports/Monthly.aspx",
   "source_host": "prod",
   "reporting_date": "2026-12-31",
-  "extracted_at_utc": "2026-12-31T13:00:03.124269+00:00",
-  "last_updated_at_utc": "2026-12-31T13:00:03.124269+00:00",
+  "extracted_at_utc": "2027-01-01T07:57:44.519755+00:00",
+  "last_updated_at_utc": "2027-01-01T07:57:44.519755+00:00",
   "currency": "INR / USD",
   "unit": "INR Crore / USD Million / Contracts",
   "validation_status": "PASS",
@@ -17,8 +17,8 @@
     },
     "last_update_stats": {
       "inserted": 0,
-      "updated_revisions": 550,
-      "unchanged": 0
+      "updated_revisions": 0,
+      "unchanged": 550
     },
     "categories": [
       "AIFs",
@@ -11052,9 +11052,9 @@
       "unique_dates": 22
     },
     "last_update_stats": {
-      "inserted": 198,
+      "inserted": 0,
       "updated_revisions": 0,
-      "unchanged": 0
+      "unchanged": 198
     },
     "products": [
       "Commodity Futures",
