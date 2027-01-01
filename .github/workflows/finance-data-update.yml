@@ -66,18 +66,38 @@ jobs:
             python scrapers/fortnightly_sector.py --host "$NSDL_HOST" --max-periods "$MAX_FORTNIGHTLY" || FAILED=1
           fi
           python scrapers/financial_year.py --host "$NSDL_HOST" || FAILED=1
-          echo "Any scraper failed: $FAILED"
+          if [ "$FAILED" -ne 0 ]; then
+            echo "ERROR: One or more scrapers failed."
+            exit 1
+          fi
 
-      - name: Verify API reads all 4 JSON files cleanly
+      - name: Validate all 4 generated JSON files
+        run: python database/backfill.py --dry-run
+
+      - name: Sync validated data to Neon PostgreSQL
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "ERROR: GitHub Actions secret DATABASE_URL is not configured."
+            exit 1
+          fi
+          python database/backfill.py
+
+      - name: Verify API reads from Neon cleanly
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
           python -c "
           from fastapi.testclient import TestClient
           from api import app
           c = TestClient(app)
+          root = c.get('/')
+          assert root.status_code == 200 and root.json()['data_source'] == 'neon', 'API did not use Neon'
           for ep in ['/api/latest', '/api/current-month', '/api/fortnightly-sector', '/api/financial-year']:
               r = c.get(ep)
               assert r.status_code == 200, f'{ep} failed: {r.status_code}'
-              print(ep, 'OK')
+              print(ep, 'OK (neon)')
           "
 
       - name: Commit updated JSON files (loop-safe)
